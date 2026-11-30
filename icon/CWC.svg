@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1f8a66"/>
+      <stop offset="1" stop-color="#0c4936"/>
+    </linearGradient>
+    <radialGradient id="hi" cx="0.25" cy="0.18" r="0.72">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="232" fill="url(#bg)"/>
+  <rect width="1024" height="1024" rx="232" fill="url(#hi)"/>
+  <rect x="34" y="34" width="956" height="956" rx="204" fill="none"
+        stroke="#ffffff" stroke-opacity="0.14" stroke-width="6"/>
+  <text x="512" y="596" text-anchor="middle"
+        font-family="Helvetica Neue, Helvetica, Arial, sans-serif"
+        font-size="312" font-weight="700" letter-spacing="-8"
+        fill="#ffffff">CWC</text>
+  <g transform="translate(512 772)" fill="none" stroke="#ffffff"
+     stroke-opacity="0.92" stroke-width="28" stroke-linecap="round">
+    <rect x="-176" y="-54" width="196" height="108" rx="54" transform="rotate(-26)"/>
+    <rect x="-20" y="-54" width="196" height="108" rx="54" transform="rotate(-26)"/>
+  </g>
+</svg>
