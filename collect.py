@@ -22,6 +22,7 @@ import re
 import shutil
 import sqlite3
 import ssl
+import subprocess
 import sys
 import time
 import urllib.error
@@ -117,6 +118,32 @@ def find_profile():
     return (best[1], "") if best else (None, "没有找到带 Favicons 的 profile")
 
 
+def io_signature(profile):
+    """只 stat，不读库：Favicons 与 Sessions 的 (mtime_ns, size)。
+
+    10 秒轮询时，绝大多数 run 什么都没变；用这个签名直接退出，
+    避免每 10 秒解析 1.3 MB 的 links.json。
+    """
+    try:
+        st = os.stat(os.path.join(profile, "Favicons"))
+    except OSError:
+        return None
+    sessions = []
+    ses_dir = os.path.join(profile, "Sessions")
+    try:
+        names = os.listdir(ses_dir)
+    except OSError:
+        names = []
+    for name in names:
+        try:
+            s = os.stat(os.path.join(ses_dir, name))
+        except OSError:
+            continue
+        sessions.append([name, s.st_mtime_ns, s.st_size])
+    sessions.sort()
+    return {"fav": [st.st_mtime_ns, st.st_size], "sessions": sessions}
+
+
 def sync_favicons(profile, quiet=False):
     """把 Favicons 复制一份再读。微信运行时会锁库，直接读会 SQLITE_BUSY。"""
     os.makedirs(CACHE_DIR, exist_ok=True)
@@ -142,7 +169,21 @@ def sync_favicons(profile, quiet=False):
     tmp = dst + ".tmp"
     for attempt in range(3):
         try:
-            shutil.copy2(src, tmp)
+            # APFS 上用 clonefile（cp -c）做写时复制：24MB 的库约 0.02 秒，
+            # 不产生真实的数据拷贝；不支持时退回 shutil.copy2。
+            cloned = False
+            try:
+                result = subprocess.run(
+                    ["cp", "-c", src, tmp],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+                cloned = result.returncode == 0
+            except OSError:
+                cloned = False
+            if not cloned:
+                shutil.copy2(src, tmp)
             con = sqlite3.connect(tmp, timeout=5)
             ok = con.execute("PRAGMA quick_check").fetchone()
             con.close()
@@ -169,7 +210,9 @@ def read_favicons(db_path):
     try:
         rows = con.execute(
             "SELECT id, page_url FROM icon_mapping "
-            "WHERE page_url LIKE '%mp.weixin.qq.com%' ORDER BY id"
+            "WHERE page_url GLOB 'https://mp.weixin.qq.com/*' "
+            "   OR page_url GLOB 'http://mp.weixin.qq.com/*' "
+            "ORDER BY id"
         ).fetchall()
     finally:
         con.close()
@@ -792,9 +835,26 @@ def main():
 
     os.makedirs(CACHE_DIR, exist_ok=True)
 
+    state = load_json(STATE_PATH, {})
+    forced = args.rebuild or args.backfill or args.titles or args.retry_titles
+    profile = None
+    perr = ""
+    sig = None
+    if not args.rebuild:
+        profile, perr = (args.profile, "") if args.profile else find_profile()
+        if profile:
+            sig = io_signature(profile)
+            if not forced and sig is not None and state.get("io_sig") == sig:
+                state["last_run"] = now_iso()
+                if args.background:
+                    state["bg_ok"] = True
+                    state["bg_error"] = ""
+                    state["bg_at"] = now_iso()
+                save_json(STATE_PATH, state)
+                return
+
     data = load_json(LINKS_PATH, {"version": 1, "items": []})
     items = {it["key"]: it for it in data.get("items", []) if it.get("key")}
-    state = load_json(STATE_PATH, {})
 
     # 老数据没有 biz / stale 字段：从 key / url 里补；key 形如 long:<biz>:<mid>:<idx>
     for it in items.values():
@@ -817,7 +877,6 @@ def main():
     prev_bg = state.get("bg_ok")
 
     if not args.rebuild:
-        profile, perr = (args.profile, "") if args.profile else find_profile()
         if not profile:
             if args.background:
                 state["bg_ok"] = False
@@ -905,6 +964,7 @@ def main():
             added_total += added
 
     ordered = sorted(items.values(), key=lambda it: it.get("seq", 0))
+    titled = 0
     if not args.rebuild and not args.no_auto_titles:
         pending = [
             it for it in ordered
@@ -913,14 +973,17 @@ def main():
         if pending:
             got = enrich_titles(pending, 5, args.quiet)
             if got:
+                titled += got
                 log("自动补标题 +%d" % got, args.quiet)
     if args.titles:
         got = enrich_titles(ordered, args.titles, args.quiet, args.retry_titles)
         log("标题抓取成功 %d/%d" % (got, args.titles), args.quiet)
 
     status_flip = args.background and prev_bg != state.get("bg_ok")
-    changed = bool(added_total) or status_flip
+    changed = bool(added_total) or status_flip or bool(titled)
     need_build = changed or not args.quiet or not os.path.exists(LINKS_PATH)
+    if sig is not None:
+        state["io_sig"] = sig
     save_json(STATE_PATH, state)
     if need_build:
         save_json(LINKS_PATH, {"version": 1, "generated_at": now_iso(), "items": ordered})
