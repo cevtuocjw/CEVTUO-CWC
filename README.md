@@ -4,6 +4,8 @@
 
 ![Cevtuo-CWC](docs/cwc-list.jpg)
 
+演示视频：[docs/cwc-select.mp4](docs/cwc-select.mp4)（9 秒，范围选择 → 复制选中）
+
 - 项目页：<https://apps.cevtuogrnd.com/cwc/>
 - 适用：macOS + 微信 4.x（Chromium 内核）
 - 数据只留在本机；页面只绑 `127.0.0.1`
