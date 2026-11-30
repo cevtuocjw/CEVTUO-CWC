@@ -6,7 +6,8 @@
 
 演示视频：[docs/cwc-select.mp4](docs/cwc-select.mp4)（9 秒，范围选择 → 复制选中）
 
-- 项目页：<https://apps.cevtuogrnd.com/cwc/>
+- 产品页：<https://apps.cevtuogrnd.com/p/cwc.html>
+- 使用说明：<https://apps.cevtuogrnd.com/cwc/>
 - 适用：macOS + 微信 4.x（Chromium 内核）
 - 数据只留在本机；页面只绑 `127.0.0.1`
 
@@ -25,6 +26,20 @@
 不是「关闭文章才触发」。`collect.py` 每 **10 秒**扫一次，并由 launchd 的
 `WatchPaths` 监听 `Favicons` 与 `Sessions`。打开文章时 `Sessions` 先写入，
 所以新链接通常几秒内出现；`Favicons` 落盘更晚，是兜底。
+
+## 在微信里怎么用
+
+1. **打开文章**：微信 Mac 4.x 里点开任意公众号文章。它会在内置浏览器打开——设置里的
+   「使用系统默认浏览器打开第三方网页」不覆盖公众号，这是微信的设计，不是设置没生效。
+2. **不用关闭**：打开后等 10 秒左右，CWC 从 `Sessions` / `Favicons` 记录；页面顶部会亮出
+   「有 N 篇新文章」。不需要关闭文章再等。
+3. **批量**：连续打开几篇，等提示后点刷新。点第一行，Command 点后面一行，中间全部选中；
+   「复制选中」只输出链接，一行一个。
+4. **近期复制**：Tuna / app 的「近期复制」只取上次复制之后的新文章。第一次没有游标时，
+   先取「今日新发现」的一批；复制一次后游标推进，之后每天只拿增量。
+
+**没出现？** 确认微信是 4.x；页面顶部后台状态是否绿色；给 Python 完全磁盘访问；
+还不行就跑一次 `python3 collect.py --quiet`，看 `logs/collect.log`。
 
 ## 功能
 
@@ -154,10 +169,36 @@ python3 collect.py --rebuild                # 只重生成页面
 
 ## 资源占用
 
-- 空闲 run（每 10 秒）：约 0.05–0.09 秒 CPU，峰值约 28 MB；只 stat 签名，不解析 `links.json`。
-- `Favicons` 变化时：约 0.3–0.4 秒；用 APFS `cp -c` 写时复制，不产生 25 MB 数据拷贝。
-- 本地服务常驻：约 15 MB；`/api/status` 约 1 ms。
-- 页面只在有新文章/状态变化时重建，不会每 10 秒重写 1.3 MB。
+实测环境：M5 / 16GB / macOS 27。
+
+| 场景 | 实测 | 说明 |
+|---|---|---|
+| 空闲 run（每 10 秒） | 0.05–0.09 秒 CPU · 28 MB | 只 stat 签名；不解析 1.3 MB 的 `links.json`（之前 57 MB） |
+| `Favicons` 变化 | 0.3–0.4 秒 · 58 MB | APFS `cp -c` 克隆 0.02 秒；GLOB 索引查询 0.01 秒（之前 `LIKE` 0.15 秒） |
+| 本地服务 | 15 MB · 1 ms/次 | `/api/status` 每 5 秒一次 |
+| 页面重建 | 仅变化时 | 不在每 10 秒重写 1.3 MB |
+
+### 四个优化点
+
+1. **空闲签名跳过**：每 10 秒只 stat `Favicons` 与 `Sessions` 的 `(mtime_ns, size)`；
+   签名没变就直接退出，不加载 `links.json`。空闲内存从 57 MB 降到 28 MB。
+2. **APFS 写时复制**：`Favicons` 变化时用 `cp -c` 克隆 24 MB 的库（0.02 秒），
+   SQLite 直接读克隆；不产生真实的数据拷贝。
+3. **GLOB 走覆盖索引**：查询从 `LIKE '%mp.weixin.qq.com%'`（全表 0.15 秒）改成
+   `GLOB 'https://mp.weixin.qq.com*'`（0.01 秒）。少掉的 4 条是 `weixin://` 伪链接，
+   `canonical` 本来就会拒绝。
+4. **按需重建页面**：只有新增文章、标题或后台状态变化时才写 `public/`；空闲不会每 10 秒
+   重写 1.3 MB。
+
+### 为什么不能直接读微信的活库
+
+微信运行时对 `Favicons` 持有独占锁；20 次 `mode=ro` 只读尝试全部返回
+`database is locked`。所以必须读副本；但副本只在文件变化时克隆，60 秒空闲采样变化 0 次。
+
+### 还能怎么省
+
+把 launchd 的 `StartInterval` 从 10 调到 15/30 秒，或只保留 `WatchPaths`。
+当前空闲约 0.5–0.9% 单核，已经低于 1%，通常不需要改。
 
 ## 已知限制
 
