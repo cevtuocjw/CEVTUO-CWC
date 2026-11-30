@@ -6,10 +6,14 @@
 
 演示视频：[docs/cwc-select.mp4](docs/cwc-select.mp4)（9 秒，范围选择 → 复制选中）
 
-- 产品页：<https://apps.cevtuogrnd.com/p/cwc.html>
-- 使用说明：<https://apps.cevtuogrnd.com/cwc/>
+- 项目站：<https://apps.cevtuogrnd.com/cwc/>（独立页面，不含 CEVTUOGRND 版式）
 - 适用：macOS + 微信 4.x（Chromium 内核）
 - 数据只留在本机；页面只绑 `127.0.0.1`
+
+## 设计参考
+
+`/cwc/` 的结构参考 awwwards 2026-11-04 Site of the Day **Grail**（Denormalized）：
+固定产品图 + 章节滚动 + 高对比衬线。只借结构，不使用其素材、文案或字体。
 
 ## 为什么不用 History
 
