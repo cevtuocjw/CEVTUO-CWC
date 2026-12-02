@@ -11,6 +11,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import collect  # noqa: E402
 
 
+def setUpModule():
+    # 测试不写项目的 logs/collect.log
+    collect.log = lambda *args, **kwargs: None
+
+
 def long_item(seq=10, title="同一篇", url=None, **extra):
     url = url or "https://mp.weixin.qq.com/s?__biz=BIZ&mid=100&idx=1&sn=abc&chksm=def"
     item = {
