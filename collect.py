@@ -434,14 +434,21 @@ def article_map(items):
     return mapping
 
 
-def upsert_item(items, by_article, item):
+def upsert_item(items, by_article, item, touch=False):
     """插入一条；若同一篇文章已有长短链，合并而不是新增。
+
+    touch=True 用于「现在又打开了一次」：合并后把代表条目的 seq 提到本次发现，
+    这样刚打开的文章仍在最上面，但只出现一次。历史清理时保持最早 seq。
 
     返回 {"stored": 新条目是否落盘, "changed": 是否有任何改动}。
     """
     key = item["key"]
     if key in items:
-        return {"stored": False, "changed": merge_item(items[key], item)}
+        changed = merge_item(items[key], item)
+        if touch and int(item.get("seq", 0) or 0) > int(items[key].get("seq", 0) or 0):
+            items[key]["seq"] = item["seq"]
+            changed = True
+        return {"stored": False, "changed": changed}
 
     art = article_key(item)
     other_key = by_article.get(art) if art else None
@@ -454,7 +461,11 @@ def upsert_item(items, by_article, item):
             items[key] = item
             by_article[art] = key
             return {"stored": True, "changed": True}
-        return {"stored": False, "changed": merge_item(other, item)}
+        changed = merge_item(other, item)
+        if touch and int(item.get("seq", 0) or 0) > int(other.get("seq", 0) or 0):
+            other["seq"] = item["seq"]
+            changed = True
+        return {"stored": False, "changed": changed}
 
     items[key] = item
     if art:
@@ -1426,8 +1437,8 @@ def run(args):
                             "seq": next_seq,
                         }
                         result = upsert_item(items, by_article, item)
+                        next_seq += 1  # 即使被合并，这个序号也算用掉了，避免和后续条目撞号
                         if result["stored"]:
-                            next_seq += 1
                             added += 1
                         elif result["changed"]:
                             merged_total += 1
@@ -1463,9 +1474,9 @@ def run(args):
                     "backfill": False,
                     "seq": next_seq,
                 }
-                result = upsert_item(items, by_article, item)
+                result = upsert_item(items, by_article, item, touch=True)
+                next_seq += 1  # 即使被合并，这个序号也算用掉了
                 if result["stored"]:
-                    next_seq += 1
                     added += 1
                 elif result["changed"]:
                     merged_total += 1

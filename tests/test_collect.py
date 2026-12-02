@@ -161,6 +161,28 @@ class DedupeTest(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertIn("long:BIZ:100:1", items)
 
+    def test_reopened_short_moves_long_to_top(self):
+        long = long_item(seq=10)
+        items = {long["key"]: long}
+        by_article = collect.article_map(items)
+        incoming = short_item(article="BIZ:100:1", seq=99)
+
+        result = collect.upsert_item(items, by_article, incoming, touch=True)
+
+        self.assertFalse(result["stored"])
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items["long:BIZ:100:1"]["seq"], 99)
+
+    def test_historical_dedupe_keeps_earliest_seq(self):
+        long = long_item(seq=10)
+        items = {long["key"]: long}
+        by_article = collect.article_map(items)
+        incoming = short_item(article="BIZ:100:1", seq=99)
+
+        collect.upsert_item(items, by_article, incoming, touch=False)
+
+        self.assertEqual(items["long:BIZ:100:1"]["seq"], 10)
+
     def test_upsert_upgrades_short_to_long(self):
         short = short_item(article="BIZ:100:1")
         items = {short["key"]: short}
