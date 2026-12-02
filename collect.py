@@ -1451,12 +1451,18 @@ def run(args):
             # 当前标签页：很多时候文章还没写 favicon，Sessions 已经先有了
             next_seq = int(state.get("next_seq", 1) or 1)
             added = 0
+            seen_keys = set()
             for url in session_urls(profile):
                 found = canonical(url)
                 if not found:
                     continue
                 kind, key, clean = found
                 full_key = "%s:%s" % (kind, key)
+                # 多个 Tabs_* 文件会重复列出同一个标签页；本轮只看一次，
+                # 否则同一条短链会被反复解析、反复把 seq 往后推。
+                if full_key in seen_keys:
+                    continue
+                seen_keys.add(full_key)
                 if full_key in items:
                     continue
                 # 短链先解析真身：同一篇文章如果已经在 Favicons 里以长链存在，
