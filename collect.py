@@ -15,7 +15,9 @@
 """
 
 import argparse
+import fcntl
 import html
+import http.client
 import json
 import os
 import re
@@ -27,6 +29,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -41,6 +44,7 @@ TXT_PATH = os.path.join(PUBLIC_DIR, "links.txt")
 LATEST_PATH = os.path.join(PUBLIC_DIR, "latest.txt")
 PUBLIC_JSON = os.path.join(PUBLIC_DIR, "links.json")
 LOG_PATH = os.path.join(LOG_DIR, "collect.log")
+LOCK_PATH = os.path.join(ROOT, "state", "collect.lock")
 
 PROFILE_BASE = os.path.expanduser(
     "~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium/web/profiles"
@@ -58,6 +62,22 @@ OG_TITLE_PATTERNS = [
 TITLE_PATTERN = re.compile(rb"<title>([^<]{1,300})</title>")
 SHORT_TOKEN = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 ARTICLE_QUERY = ("__biz", "mid", "idx", "sn", "chksm")
+
+# 短链 /s/<token> 不会 302 到长链，但页面脚本里有文章自身的标识。
+# 变量在约 470 KB 处出现，读 768 KB 足够；解析到四个变量就提前断开。
+SHORT_VAR_PATTERNS = {
+    name: re.compile((r'var %s\s*=\s*"([^"]{0,400})"' % name).encode("ascii"))
+    for name in ("biz", "mid", "idx", "sn")
+}
+SHORT_PAGE_LIMIT = 768 * 1024
+RESOLVE_COOLDOWN = 30 * 60
+RESOLVE_MAX_ATTEMPTS = 3
+
+# 另一种短链页面（活动/临时链接）不写 var biz，而是在脚本对象里写
+# bizuin / mid / idx，值用单引号，且后面常跟 ` * 1`。
+SHORT_FALLBACK_BIZ = re.compile(rb"bizuin:\s*'([^']{4,200})'")
+SHORT_FALLBACK_MID = re.compile(rb"\bmid:\s*'(\d{4,})'")
+SHORT_FALLBACK_IDX = re.compile(rb"\bidx:\s*'(\d{1,3})'")
 
 
 def log(msg, quiet=False):
@@ -87,8 +107,43 @@ def save_json(path, obj):
     os.replace(tmp, path)
 
 
+def save_text(path, text):
+    # 先写临时文件再替换：server 正在对外供页时不会读到写了一半的 1.4 MB HTML
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
 def now_iso():
     return datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+
+
+@contextmanager
+def collect_lock(timeout=180):
+    """跨进程写锁：launchd 采集与页面「补标题」不能同时改 links.json。
+
+    只锁「读 → 改 → 写」这一段；复制链接只读 public 下的文件，不受影响。
+    """
+    os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
+    fh = open(LOCK_PATH, "a+")
+    deadline = time.time() + timeout
+    try:
+        while True:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    raise TimeoutError("collect.lock 等待超时")
+                time.sleep(0.2)
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        fh.close()
 
 
 def find_profile():
@@ -253,6 +308,307 @@ def canonical(url):
     return None
 
 
+def parse_short_page(blob):
+    """从短链页面里取出文章自身的 biz / mid / idx。
+
+    短链不会 302，页面脚本里的 `var biz = "..."` 才是这篇文章的真身。
+    拿不到（登录页、验证页、文章已删）就返回 None，交给后面的标题兜底。
+    """
+    found = {}
+    for name, pattern in SHORT_VAR_PATTERNS.items():
+        match = pattern.search(blob)
+        if not match:
+            break
+        value = html.unescape(match.group(1).decode("utf-8", "ignore")).strip()
+        if not value:
+            break
+        found[name] = value
+    if len(found) == 4 and found["mid"].isdigit() and found["idx"].isdigit():
+        return found["biz"], found["mid"], found["idx"]
+
+    # 备用格式：从 bizuin 开始向后找同一对象里的 mid / idx，
+    # 避免误抓脚本里别处的 mid。
+    biz = SHORT_FALLBACK_BIZ.search(blob)
+    if not biz:
+        return None
+    window = blob[biz.start():biz.start() + 8000]
+    mid = SHORT_FALLBACK_MID.search(window)
+    idx = SHORT_FALLBACK_IDX.search(window)
+    if not (mid and idx):
+        return None
+    return (
+        html.unescape(biz.group(1).decode("utf-8", "ignore")).strip(),
+        mid.group(1).decode("ascii", "ignore"),
+        idx.group(1).decode("ascii", "ignore"),
+    )
+
+
+def article_key(item):
+    """同一篇文章的身份：biz:mid:idx。长链与短链都归到这里。"""
+    art = item.get("article") or ""
+    if art:
+        return art
+    key = item.get("key") or ""
+    if key.startswith("long:"):
+        return key[len("long:"):]
+    return ""
+
+
+def _norm_title(title):
+    return re.sub(r"\s+", " ", title or "").strip()
+
+
+def _url_score(item):
+    """合并时选哪个 URL：带 chksm 的长链最稳，其次是短链，最后是无 chksm 长链。"""
+    url = item.get("url") or ""
+    if item.get("kind") == "long":
+        return 3 if "chksm=" in url else 1
+    return 2
+
+
+def merge_item(dst, src):
+    """把 src 的信息并进 dst；dst 的 key / 身份不变。返回是否有改动。"""
+    changed = False
+
+    if not dst.get("title") and src.get("title"):
+        dst["title"] = src["title"]
+        dst.pop("title_error", None)
+        dst.pop("title_attempts", None)
+        changed = True
+
+    sfs = src.get("first_seen") or ""
+    dfs = dst.get("first_seen") or ""
+    if sfs and (not dfs or sfs < dfs):
+        dst["first_seen"] = sfs
+        dst["backfill"] = bool(src.get("backfill"))
+        changed = True
+
+    sseq = int(src.get("seq", 0) or 0)
+    dseq = int(dst.get("seq", 0) or 0)
+    if sseq and (not dseq or sseq < dseq):
+        dst["seq"] = sseq
+        changed = True
+
+    if not dst.get("biz") and src.get("biz"):
+        dst["biz"] = src["biz"]
+        changed = True
+
+    if not dst.get("article") and src.get("article"):
+        dst["article"] = src["article"]
+        changed = True
+
+    if _url_score(src) > _url_score(dst):
+        dst["url"] = src["url"]
+        dst["kind"] = src.get("kind", dst.get("kind", ""))
+        dst["stale"] = bool(src.get("stale"))
+        changed = True
+
+    return changed
+
+
+def prepare_items(items):
+    """老数据补字段：biz / article / stale。可重复调用。"""
+    for it in items.values():
+        if "biz" not in it:
+            parts = it.get("key", "").split(":")
+            it["biz"] = parts[1] if (it.get("kind") == "long" and len(parts) > 2) else ""
+        if not it.get("article"):
+            key = it.get("key", "")
+            it["article"] = key[len("long:"):] if (it.get("kind") == "long" and key.startswith("long:")) else ""
+        it.setdefault(
+            "stale",
+            it.get("kind") == "long" and "chksm=" not in it.get("url", ""),
+        )
+
+
+def article_map(items):
+    """article -> 当前代表条目 key。同一篇有长短链时优先带 chksm 的长链。"""
+    mapping = {}
+    for it in items.values():
+        art = article_key(it)
+        if not art:
+            continue
+        current = mapping.get(art)
+        if current is None or _url_score(it) > _url_score(items[current]):
+            mapping[art] = it["key"]
+    return mapping
+
+
+def upsert_item(items, by_article, item):
+    """插入一条；若同一篇文章已有长短链，合并而不是新增。
+
+    返回 {"stored": 新条目是否落盘, "changed": 是否有任何改动}。
+    """
+    key = item["key"]
+    if key in items:
+        return {"stored": False, "changed": merge_item(items[key], item)}
+
+    art = article_key(item)
+    other_key = by_article.get(art) if art else None
+    other = items.get(other_key) if other_key else None
+    if other is not None:
+        # 长链比短链更适合当代表：新长链留下，旧短链并进来后删掉
+        if item.get("kind") == "long" and other.get("kind") == "short":
+            merge_item(item, other)
+            del items[other_key]
+            items[key] = item
+            by_article[art] = key
+            return {"stored": True, "changed": True}
+        return {"stored": False, "changed": merge_item(other, item)}
+
+    items[key] = item
+    if art:
+        by_article[art] = key
+    return {"stored": True, "changed": True}
+
+
+def merge_article_duplicates(items, quiet=False):
+    """按 biz:mid:idx 合并已经存在的长短链重复。"""
+    groups = {}
+    for it in list(items.values()):
+        art = article_key(it)
+        if art:
+            groups.setdefault(art, []).append(it)
+
+    merged = 0
+    for art, group in groups.items():
+        if len(group) < 2:
+            continue
+        longs = [it for it in group if it.get("kind") == "long"]
+        if longs:
+            primary = max(longs, key=_url_score)
+        else:
+            primary = min(group, key=lambda it: int(it.get("seq", 0) or 0))
+        for it in group:
+            if it is primary:
+                continue
+            merge_item(primary, it)
+            items.pop(it.get("key"), None)
+            merged += 1
+    if merged:
+        log("按文章标识合并 %d 条重复" % merged, quiet)
+    return merged
+
+
+def merge_title_duplicates(items, quiet=False):
+    """解析失败时的兜底：短链与唯一同名长链合并。
+
+    只在标题完全相同、且同名的长链只有一条时合并；时间差超过 7 天不动，
+    避免把「新闻早报」这类同名不同期的文章误并。
+    """
+    long_titles = {}
+    for it in items.values():
+        if it.get("kind") != "long":
+            continue
+        title = _norm_title(it.get("title"))
+        if title:
+            long_titles.setdefault(title, []).append(it)
+
+    merged = 0
+    for it in list(items.values()):
+        if it.get("kind") != "short":
+            continue
+        title = _norm_title(it.get("title"))
+        candidates = long_titles.get(title) if title else None
+        if not candidates or len(candidates) != 1:
+            continue
+        target = candidates[0]
+        sfs = it.get("first_seen") or ""
+        tfs = target.get("first_seen") or ""
+        if sfs and tfs:
+            try:
+                gap = abs(
+                    (datetime.strptime(sfs, "%Y-%m-%dT%H:%M:%S")
+                     - datetime.strptime(tfs, "%Y-%m-%dT%H:%M:%S")).total_seconds()
+                )
+            except ValueError:
+                gap = 0
+            if gap > 7 * 86400:
+                continue
+        merge_item(target, it)
+        items.pop(it.get("key"), None)
+        merged += 1
+    if merged:
+        log("按标题合并 %d 条长短链" % merged, quiet)
+    return merged
+
+
+def duplicate_report(items):
+    """返回 (硬重复, 软重复)。硬重复是同一 biz:mid:idx 还有多条；软重复是同名长短链。"""
+    groups = {}
+    for it in items.values():
+        art = article_key(it)
+        if art:
+            groups.setdefault(art, []).append(it.get("key", ""))
+    hard = ["article %s -> %s" % (art, ", ".join(keys))
+            for art, keys in groups.items() if len(keys) > 1]
+
+    long_titles = {}
+    for it in items.values():
+        if it.get("kind") == "long":
+            title = _norm_title(it.get("title"))
+            if title:
+                long_titles.setdefault(title, []).append(it)
+    soft = []
+    for it in items.values():
+        if it.get("kind") != "short" or not it.get("title"):
+            continue
+        title = _norm_title(it.get("title"))
+        if title in long_titles:
+            soft.append("title %r short=%s long=%s"
+                        % (title[:50], it.get("key"), long_titles[title][0].get("key")))
+    return hard, soft
+
+
+def _resolve_due(item, cooldown=RESOLVE_COOLDOWN, max_attempts=RESOLVE_MAX_ATTEMPTS):
+    if not item.get("resolve_error"):
+        return True
+    if int(item.get("resolve_attempts", 0) or 0) >= max_attempts:
+        return False
+    try:
+        failed_at = datetime.strptime(item["resolve_error"], "%Y-%m-%dT%H:%M:%S").timestamp()
+    except (KeyError, TypeError, ValueError):
+        return True
+    return time.time() - failed_at > cooldown
+
+
+def resolve_pending_shorts(items, limit=None, quiet=False):
+    """把还没解析出文章标识的短链逐条解析。返回成功条数。"""
+    targets = [
+        it for it in items.values()
+        if it.get("kind") == "short" and not it.get("article") and _resolve_due(it)
+    ]
+    targets.sort(key=lambda it: int(it.get("seq", 0) or 0), reverse=True)
+    if limit is not None:
+        targets = targets[:limit]
+
+    ok = 0
+    for i, item in enumerate(targets, 1):
+        art = resolve_short(item["url"])
+        if art:
+            item["article"] = art
+            item.pop("resolve_error", None)
+            item.pop("resolve_attempts", None)
+            ok += 1
+        else:
+            item["resolve_error"] = now_iso()
+            item["resolve_attempts"] = int(item.get("resolve_attempts", 0) or 0) + 1
+        if i % 20 == 0:
+            log("短链解析 %d/%d" % (i, len(targets)), quiet)
+        time.sleep(0.3)
+    return ok
+
+
+def dedupe_items(items, resolve_limit=0, quiet=False):
+    """合并已有重复；resolve_limit>0 时顺带解析 N 条未解析短链。返回合并条数。"""
+    prepare_items(items)
+    if resolve_limit:
+        resolve_pending_shorts(items, resolve_limit, quiet)
+    merged = merge_article_duplicates(items, quiet)
+    merged += merge_title_duplicates(items, quiet)
+    return merged
+
+
 def session_urls(profile):
     """Sessions/Tabs_* 是 Chromium 的会话序列化文件，明文，含当前标签页 URL。"""
     ses_dir = os.path.join(profile, "Sessions")
@@ -292,12 +648,15 @@ def _ssl_context():
     return ssl.create_default_context()
 
 
-def fetch_title(url, timeout=20, read_limit=512 * 1024):
-    opener = urllib.request.build_opener(
+def _url_opener():
+    return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=_ssl_context()),
     )
-    req = urllib.request.Request(
+
+
+def _request(url):
+    return urllib.request.Request(
         url,
         headers={
             "User-Agent": UA,
@@ -305,8 +664,29 @@ def fetch_title(url, timeout=20, read_limit=512 * 1024):
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.6",
         },
     )
+
+
+def resolve_short(url, timeout=20, read_limit=SHORT_PAGE_LIMIT):
+    """把 /s/<token> 解析成 biz:mid:idx；失败返回 None。"""
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        with _url_opener().open(_request(url), timeout=timeout) as resp:
+            buf = b""
+            while len(buf) < read_limit:
+                chunk = resp.read(16384)
+                if not chunk:
+                    break
+                buf += chunk
+                parsed = parse_short_page(buf)
+                if parsed:
+                    return "%s:%s:%s" % parsed
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
+        return None
+    return None
+
+
+def fetch_title(url, timeout=20, read_limit=512 * 1024):
+    try:
+        with _url_opener().open(_request(url), timeout=timeout) as resp:
             buf = b""
             while len(buf) < read_limit:
                 chunk = resp.read(16384)
@@ -324,13 +704,29 @@ def fetch_title(url, timeout=20, read_limit=512 * 1024):
                 title = html.unescape(match.group(1).decode("utf-8", "ignore")).strip()
                 if title and title != "未知错误":
                     return title
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
         return None
     return None
 
 
+def _title_retry_due(item, cooldown=30 * 60, max_attempts=3):
+    """失败的标题什么时候再试：没有失败过就直接取；失败过则冷却 30 分钟、最多 3 次。
+
+    关闭太快、网络抖一下造成的标题失败，以前会永久卡在 title_error；现在会自愈。
+    """
+    if not item.get("title_error"):
+        return True
+    if int(item.get("title_attempts", 0) or 0) >= max_attempts:
+        return False
+    try:
+        failed_at = datetime.strptime(item["title_error"], "%Y-%m-%dT%H:%M:%S").timestamp()
+    except (KeyError, TypeError, ValueError):
+        return True
+    return time.time() - failed_at > cooldown
+
+
 def enrich_titles(items, limit, quiet=False, retry=False):
-    targets = [it for it in items if not it.get("title") and (retry or not it.get("title_error"))]
+    targets = [it for it in items if not it.get("title") and (retry or _title_retry_due(it))]
     targets.sort(key=lambda it: it.get("seq", 0), reverse=True)
     ok = 0
     for i, item in enumerate(targets[:limit], 1):
@@ -338,13 +734,78 @@ def enrich_titles(items, limit, quiet=False, retry=False):
         if title:
             item["title"] = title
             item.pop("title_error", None)
+            item.pop("title_attempts", None)
             ok += 1
         else:
             item["title_error"] = now_iso()
+            item["title_attempts"] = int(item.get("title_attempts", 0) or 0) + 1
         if i % 10 == 0:
             log("标题 %d/%d" % (i, min(limit, len(targets))), quiet)
         time.sleep(1.2)
     return ok
+
+
+def retitle_items(keys=None, limit=20, progress=None):
+    """给页面上没有标题的条目重新抓标题（页面「补标题」按钮调用）。
+
+    只改 title / title_error 字段：url、seq、links.txt / latest.txt 的内容与顺序
+    一律不动，所以补标题进行中也随时可以复制全部链接。
+    网络抓取放在锁外，避免把每 10 秒一次的 launchd 采集堵住。
+    返回 (成功数, 尝试数)。
+    """
+    limit = max(1, min(100, int(limit or 20)))
+    with collect_lock():
+        data = load_json(LINKS_PATH, {"version": 1, "items": []})
+        items = {it["key"]: it for it in data.get("items", []) if it.get("key")}
+        if keys:
+            targets = [items[k] for k in keys if k in items and not items[k].get("title")]
+        else:
+            targets = [it for it in items.values() if not it.get("title")]
+        targets.sort(key=lambda it: it.get("seq", 0), reverse=True)
+        targets = [(it["key"], it["url"]) for it in targets[:limit]]
+    total = len(targets)
+    if not total:
+        return 0, 0
+    if progress:
+        try:
+            progress(0, total, 0)
+        except Exception:
+            pass
+
+    results = []
+    ok = 0
+    for i, (key, url) in enumerate(targets, 1):
+        title = fetch_title(url)
+        if title:
+            ok += 1
+        results.append((key, title))
+        if progress:
+            try:
+                progress(i, total, ok)
+            except Exception:
+                pass
+        if i < total:
+            time.sleep(1.2)
+
+    # 重新读一次再写回：抓标题期间后台采集可能新增了文章，不能拿旧快照覆盖
+    with collect_lock():
+        data = load_json(LINKS_PATH, {"version": 1, "items": []})
+        items = {it["key"]: it for it in data.get("items", []) if it.get("key")}
+        for key, title in results:
+            item = items.get(key)
+            if item is None:
+                continue
+            if title:
+                item["title"] = title
+                item.pop("title_error", None)
+                item.pop("title_attempts", None)
+            else:
+                item["title_error"] = now_iso()
+                item["title_attempts"] = int(item.get("title_attempts", 0) or 0) + 1
+        ordered = sorted(items.values(), key=lambda it: it.get("seq", 0))
+        save_json(LINKS_PATH, {"version": 1, "generated_at": now_iso(), "items": ordered})
+        build_index(ordered, load_json(STATE_PATH, {}))
+    return ok, total
 
 
 def build_index(items, state=None):
@@ -379,15 +840,9 @@ def build_index(items, state=None):
     page = page.replace("__NEW_TODAY__", str(new_today))
     page = page.replace("__GENERATED__", now_iso())
     page = page.replace("__DATA__", data)
-    with open(INDEX_PATH, "w", encoding="utf-8") as fh:
-        fh.write(page)
-
-    with open(TXT_PATH, "w", encoding="utf-8") as fh:
-        for it in fresh:
-            fh.write(it["url"] + "\n")
-    with open(LATEST_PATH, "w", encoding="utf-8") as fh:
-        for it in fresh[:60]:
-            fh.write(it["url"] + "\n")
+    save_text(INDEX_PATH, page)
+    save_text(TXT_PATH, "".join(it["url"] + "\n" for it in fresh))
+    save_text(LATEST_PATH, "".join(it["url"] + "\n" for it in fresh[:60]))
     save_json(PUBLIC_JSON, {"version": 1, "generated_at": now_iso(), "items": ordered})
 
 
@@ -433,16 +888,21 @@ button.primary{background:var(--accent);border-color:var(--accent);color:var(--a
 button:disabled{opacity:.45;cursor:default}
 label.chk{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--muted);cursor:pointer}
 main{max-width:1120px;margin:0 auto;padding:14px 20px 60px}
-table{width:100%;border-collapse:collapse}
+table{width:100%;border-collapse:collapse;table-layout:fixed}
 th,td{text-align:left;vertical-align:top;padding:9px 8px;border-bottom:1px solid var(--line)}
 th{font-size:12px;color:var(--muted);font-weight:600;background:var(--bg)}
-td.c{width:26px}
-td.t{max-width:640px}
-.title{font-weight:550;color:var(--fg);text-decoration:none;display:block}
+th.c,td.c{width:34px}
+th:nth-child(3),td:nth-child(3){width:120px}
+th:nth-child(4),td:nth-child(4){width:90px}
+th:nth-child(5),td:nth-child(5){width:88px}
+td.t{overflow:hidden}
+.title{font-weight:550;color:var(--fg);text-decoration:none;display:block;
+  overflow-wrap:anywhere}
 .title:hover{color:var(--accent)}
 .untitled{color:var(--muted);font-weight:400}
+/* 一条链接永远占一行：超长就省略号，悬停看全，复制按钮给的仍是完整 URL */
 .url{font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--muted);
-  word-break:break-all;margin-top:2px}
+  margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
 .biz{font:11px ui-monospace,Menlo,monospace;color:var(--muted)}
 .date{font-size:12px;color:var(--muted);white-space:nowrap}
 .mini{font-size:12px;padding:4px 7px;border-radius:6px}
@@ -500,6 +960,7 @@ tr.sel:hover{background:color-mix(in srgb,var(--accent) 19%,transparent)}
       <button id="selAll">全选筛选结果</button>
       <button id="clear">清空</button>
       <button id="copySel" class="primary" disabled>复制选中 (0)</button>
+      <button id="retitle" title="给本页最新的 20 篇未取标题文章重新抓标题；只改标题，不影响复制链接">补标题</button>
       <button id="reload">刷新</button>
     </div>
     <div class="banner">
@@ -533,6 +994,9 @@ const $ = id => document.getElementById(id);
 const rowsEl = $("rows"), emptyEl = $("empty");
 const copyBtn = $("copySel"), qEl = $("q");
 const onlyTitleEl = $("onlyTitle"), onlyNewEl = $("onlyNew"), showStaleEl = $("showStale");
+const retitleBtn = $("retitle");
+let retitleBusy = false;      // 后台正在补标题
+let retitleNotice = "";       // 补完提示，刷新后清除
 
 let page = Number(sessionStorage.getItem("wx.page") || 1) || 1;
 let anchorKey = sessionStorage.getItem("wx.anchor") || null;
@@ -572,6 +1036,16 @@ function syncOnly(){
     ? "上次复制到 seq " + lastCopiedSeq + "。"
     : "还没有复制记录，先选一段复制一次。") + "点击只选中，不会直接复制。";
 }
+function untitledOnPage(){
+  const list = filtered();
+  const start = (page - 1) * PAGE_SIZE;
+  return list.slice(start, start + PAGE_SIZE).filter(it => !it.title && !it.stale).map(it => it.key);
+}
+function syncRetitle(){
+  const n = Math.min(untitledOnPage().length, 20);
+  retitleBtn.disabled = retitleBusy || retitleNotice !== "" || n === 0;
+  retitleBtn.textContent = retitleBusy ? "补标题中…" : (n ? "补标题 (" + n + ")" : "补标题");
+}
 function render(opts){
   opts = opts || {};
   const list = filtered();
@@ -590,7 +1064,7 @@ function render(opts){
     return `<tr data-key="${esc(key)}" class="row${sel}">
       <td class="c"><input type="checkbox" ${selected.has(key) ? "checked" : ""}></td>
       <td class="t"><a class="title" href="${url}" target="_blank" rel="noopener">${title}</a>${badge}
-        <div class="url">${url}</div></td>
+        <div class="url" title="${url}">${url}</div></td>
       <td class="biz" title="${esc(it.key)}">${esc(shortBiz(biz))}</td>
       <td class="date">${esc(it.first_seen ? fmtDate(it.first_seen) : "历史")}</td>
       <td><button class="mini copyOne">复制链接</button></td>
@@ -619,6 +1093,7 @@ function render(opts){
   });
   updatePager(list.length, pages, start);
   syncOnly();
+  syncRetitle();
   persistSel();
   if (opts.scroll) {
     const top = document.querySelector("main").offsetTop;
@@ -759,6 +1234,31 @@ copyBtn.addEventListener("click", () => {
   copyURLs(picked.map(it => it.url), picked);
   if (skipped) toast("已复制 " + picked.length + " 条（跳过 " + skipped + " 条失效）");
 });
+retitleBtn.addEventListener("click", async () => {
+  const keys = untitledOnPage().slice(0, 20);
+  if (!keys.length){ toast("本页都有标题了"); return; }
+  retitleBusy = true;
+  syncRetitle();
+  try {
+    const r = await fetch("/api/retitle", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({keys: keys, limit: 20})
+    });
+    const j = await r.json();
+    if (!j.started && !j.running){
+      toast(j.error || "补标题没有启动");
+      retitleBusy = false;
+      syncRetitle();
+      return;
+    }
+    toast("后台补标题 " + keys.length + " 条，随时可以复制链接");
+  } catch (e) {
+    toast("补标题请求失败");
+    retitleBusy = false;
+    syncRetitle();
+  }
+});
 $("reload").addEventListener("click", () => location.reload());
 $("prev").addEventListener("click", () => go(page - 1));
 $("next").addEventListener("click", () => go(page + 1));
@@ -790,12 +1290,28 @@ async function checkLive(){
     const j = await r.json();
     const diff = (j.count || 0) - DATA.length;
     const el = $("live");
-    if (diff > 0){
-      el.textContent = "有 " + diff + " 篇新文章 · 点击刷新";
-      el.hidden = false;
-    } else {
-      el.hidden = true;
+    const rt = j.retitle || {};
+    if (rt.running){
+      retitleBusy = true;
+      retitleBtn.disabled = true;
+      retitleBtn.textContent = "补标题中 " + (rt.done || 0) + "/" + (rt.total || 0);
+    } else if (retitleBusy){
+      retitleBusy = false;
+      syncRetitle();
+      if (rt.ok > 0){
+        retitleNotice = "已补 " + rt.ok + " 个标题 · 点击刷新";
+        toast("已补 " + rt.ok + " 个标题");
+      } else if (rt.error){
+        toast("补标题失败：" + rt.error);
+      } else {
+        toast("没有补到新标题");
+      }
     }
+    const notice = diff > 0
+      ? "有 " + diff + " 篇新文章 · 点击刷新"
+      : retitleNotice;
+    el.textContent = notice;
+    el.hidden = !notice;
     const bg = document.querySelector(".bgstatus");
     if (bg && typeof j.bg_ok === "boolean"){
       if (j.bg_ok){
@@ -821,18 +1337,7 @@ pullMarker();
 """
 
 
-def main():
-    ap = argparse.ArgumentParser(description="收集微信内置浏览器打开过的公众号文章链接")
-    ap.add_argument("--backfill", action="store_true", help="从头重扫 Favicons（默认也会，只是有水位时只取新增）")
-    ap.add_argument("--titles", type=int, default=0, help="为最新的 N 篇抓标题（默认 0）")
-    ap.add_argument("--no-auto-titles", action="store_true", help="不给新发现的条目自动补标题")
-    ap.add_argument("--retry-titles", action="store_true", help="重试之前失败的标题")
-    ap.add_argument("--rebuild", action="store_true", help="不读库，只按 links.json 重新生成页面")
-    ap.add_argument("--quiet", action="store_true")
-    ap.add_argument("--background", action="store_true", help="launchd 调用：记录后台采集状态")
-    ap.add_argument("--profile", help="手动指定 profile 目录")
-    args = ap.parse_args()
-
+def run(args):
     os.makedirs(CACHE_DIR, exist_ok=True)
 
     state = load_json(STATE_PATH, {})
@@ -855,16 +1360,8 @@ def main():
 
     data = load_json(LINKS_PATH, {"version": 1, "items": []})
     items = {it["key"]: it for it in data.get("items", []) if it.get("key")}
-
-    # 老数据没有 biz / stale 字段：从 key / url 里补；key 形如 long:<biz>:<mid>:<idx>
-    for it in items.values():
-        if "biz" not in it:
-            parts = it["key"].split(":")
-            it["biz"] = parts[1] if (it.get("kind") == "long" and len(parts) > 2) else ""
-        it.setdefault(
-            "stale",
-            it.get("kind") == "long" and "chksm=" not in it.get("url", ""),
-        )
+    prepare_items(items)
+    by_article = article_map(items)
 
     # 首次回填的那批没有真实发现时间，统一标成历史；只做一次
     if not state.get("backfill_marked"):
@@ -874,6 +1371,7 @@ def main():
         state["backfill_marked"] = True
 
     added_total = 0
+    merged_total = 0
     prev_bg = state.get("bg_ok")
 
     if not args.rebuild:
@@ -914,19 +1412,25 @@ def main():
                         full_key = "%s:%s" % (kind, key)
                         if full_key in items:
                             continue
-                        items[full_key] = {
+                        art = key if kind == "long" else ""
+                        item = {
                             "key": full_key,
                             "kind": kind,
                             "url": clean,
                             "title": "",
                             "biz": key.split(":")[0] if kind == "long" else "",
+                            "article": art,
                             "stale": kind == "long" and "chksm=" not in clean,
                             "first_seen": "" if is_backfill else now_iso(),
                             "backfill": is_backfill,
                             "seq": next_seq,
                         }
-                        next_seq += 1
-                        added += 1
+                        result = upsert_item(items, by_article, item)
+                        if result["stored"]:
+                            next_seq += 1
+                            added += 1
+                        elif result["changed"]:
+                            merged_total += 1
                     state["fav_rowid"] = max_id
                     state["next_seq"] = next_seq
                     if added:
@@ -944,31 +1448,46 @@ def main():
                 full_key = "%s:%s" % (kind, key)
                 if full_key in items:
                     continue
-                items[full_key] = {
+                # 短链先解析真身：同一篇文章如果已经在 Favicons 里以长链存在，
+                # 这次就只合并，不再新增一条重复。
+                art = key if kind == "long" else (resolve_short(clean) or "")
+                item = {
                     "key": full_key,
                     "kind": kind,
                     "url": clean,
                     "title": "",
                     "biz": key.split(":")[0] if kind == "long" else "",
+                    "article": art,
                     "stale": kind == "long" and "chksm=" not in clean,
                     "first_seen": now_iso(),
                     "backfill": False,
                     "seq": next_seq,
                 }
-                next_seq += 1
-                added += 1
+                result = upsert_item(items, by_article, item)
+                if result["stored"]:
+                    next_seq += 1
+                    added += 1
+                elif result["changed"]:
+                    merged_total += 1
             state["next_seq"] = next_seq
             state["last_run"] = now_iso()
             if added:
                 log("Sessions 新增 %d 篇" % added, args.quiet)
             added_total += added
 
+    # 兜底去重：新短链解析失败、或历史数据里已经存在的长短链，在这里合并。
+    # 每次最多现场解析 3 条短链，避免把后台采集拖长。
+    dedupe_merged = 0
+    if not args.rebuild and not args.no_auto_dedupe:
+        dedupe_merged = dedupe_items(items, resolve_limit=3, quiet=args.quiet)
+        merged_total += dedupe_merged
+
     ordered = sorted(items.values(), key=lambda it: it.get("seq", 0))
     titled = 0
     if not args.rebuild and not args.no_auto_titles:
         pending = [
             it for it in ordered
-            if it.get("first_seen") and not it.get("title") and not it.get("title_error")
+            if it.get("first_seen") and not it.get("title") and _title_retry_due(it)
         ]
         if pending:
             got = enrich_titles(pending, 5, args.quiet)
@@ -980,7 +1499,7 @@ def main():
         log("标题抓取成功 %d/%d" % (got, args.titles), args.quiet)
 
     status_flip = args.background and prev_bg != state.get("bg_ok")
-    changed = bool(added_total) or status_flip or bool(titled)
+    changed = bool(added_total) or bool(merged_total) or status_flip or bool(titled)
     need_build = changed or not args.quiet or not os.path.exists(LINKS_PATH)
     if sig is not None:
         state["io_sig"] = sig
@@ -988,8 +1507,79 @@ def main():
     if need_build:
         save_json(LINKS_PATH, {"version": 1, "generated_at": now_iso(), "items": ordered})
         build_index(ordered, state)
-        log("写入 %d 篇（新增 %d）→ index.html / links.txt / latest.txt"
-            % (len(ordered), added_total), args.quiet)
+        log("写入 %d 篇（新增 %d，合并 %d）→ index.html / links.txt / latest.txt"
+            % (len(ordered), added_total, merged_total), args.quiet)
+
+
+def dedupe_command(args):
+    """独立去重：先在锁外解析短链（网络慢），再在锁内合并、重建页面。
+
+    这样 launchd 每 10 秒的采集只会短暂等写锁，不会陪着等一百多个网页。
+    """
+    started = time.time()
+    data = load_json(LINKS_PATH, {"version": 1, "items": []})
+    items = {it["key"]: it for it in data.get("items", []) if it.get("key")}
+    prepare_items(items)
+
+    pending = [
+        it for it in items.values()
+        if it.get("kind") == "short" and not it.get("article")
+    ]
+    log("短链待解析 %d 条" % len(pending), args.quiet)
+    resolved = resolve_pending_shorts(items, args.dedupe_limit or None, args.quiet)
+    resolutions = {
+        it["key"]: it["article"]
+        for it in items.values()
+        if it.get("kind") == "short" and it.get("article")
+    }
+
+    with collect_lock():
+        data = load_json(LINKS_PATH, {"version": 1, "items": []})
+        current = {it["key"]: it for it in data.get("items", []) if it.get("key")}
+        prepare_items(current)
+        for key, art in resolutions.items():
+            it = current.get(key)
+            if it is not None and not it.get("article"):
+                it["article"] = art
+
+        merged = dedupe_items(current, resolve_limit=0, quiet=args.quiet)
+        hard, soft = duplicate_report(current)
+        ordered = sorted(current.values(), key=lambda it: it.get("seq", 0))
+        save_json(LINKS_PATH, {"version": 1, "generated_at": now_iso(), "items": ordered})
+        build_index(ordered, load_json(STATE_PATH, {}))
+
+        elapsed = time.time() - started
+        log("短链解析 %d/%d，合并 %d 条，现有 %d 篇；用时 %.0fs"
+            % (resolved, len(pending), merged, len(ordered), elapsed), args.quiet)
+        for line in soft[:10]:
+            log("同名长短链仍未合并（可能不是同一期）: " + line, args.quiet)
+        if hard:
+            for line in hard[:20]:
+                log("仍有硬重复: " + line, args.quiet)
+            log("去重未完成：还有 %d 组同一篇文章的多条记录" % len(hard), args.quiet)
+            raise SystemExit(1)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="收集微信内置浏览器打开过的公众号文章链接")
+    ap.add_argument("--backfill", action="store_true", help="从头重扫 Favicons（默认也会，只是有水位时只取新增）")
+    ap.add_argument("--titles", type=int, default=0, help="为最新的 N 篇抓标题（默认 0）")
+    ap.add_argument("--no-auto-titles", action="store_true", help="不给新发现的条目自动补标题")
+    ap.add_argument("--retry-titles", action="store_true", help="重试之前失败的标题")
+    ap.add_argument("--rebuild", action="store_true", help="不读库，只按 links.json 重新生成页面")
+    ap.add_argument("--dedupe", action="store_true", help="解析短链并按文章标识合并重复，然后重建页面")
+    ap.add_argument("--dedupe-limit", type=int, default=0, help="--dedupe 本次最多解析多少条短链（0=全部）")
+    ap.add_argument("--no-auto-dedupe", action="store_true", help="日常采集不自动解析短链/合并重复")
+    ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("--background", action="store_true", help="launchd 调用：记录后台采集状态")
+    ap.add_argument("--profile", help="手动指定 profile 目录")
+    args = ap.parse_args()
+
+    if args.dedupe:
+        dedupe_command(args)
+        return
+    with collect_lock():
+        run(args)
 
 
 if __name__ == "__main__":

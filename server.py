@@ -16,6 +16,8 @@ import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+import collect as cwc
+
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PUBLIC = os.path.join(ROOT, "public")
 LINKS = os.path.join(PUBLIC, "links.json")
@@ -24,6 +26,38 @@ STATE = os.path.join(ROOT, "state.json")
 
 _lock = threading.Lock()
 _cache = {"mtime": None, "items": []}
+
+# 「补标题」后台任务状态：页面每 5 秒轮询 /api/status 显示进度。
+_retitle_guard = threading.Lock()
+_retitle = {
+    "running": False, "done": 0, "total": 0, "ok": 0,
+    "started": "", "finished": "", "error": "",
+}
+
+
+def retitle_snapshot():
+    with _retitle_guard:
+        return dict(_retitle)
+
+
+def _retitle_worker(keys, limit):
+    def progress(done, total, ok):
+        with _retitle_guard:
+            _retitle.update(done=done, total=total, ok=ok)
+
+    try:
+        ok, total = cwc.retitle_items(keys, limit, progress)
+        with _retitle_guard:
+            _retitle.update(
+                running=False, done=total, total=total, ok=ok,
+                finished=time.strftime("%Y-%m-%dT%H:%M:%S"),
+            )
+    except Exception as exc:
+        with _retitle_guard:
+            _retitle.update(
+                running=False, error=str(exc),
+                finished=time.strftime("%Y-%m-%dT%H:%M:%S"),
+            )
 
 
 def load_items():
@@ -97,6 +131,13 @@ class Handler(SimpleHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def end_headers(self):
+        # 页面/数据每次都要拿最新的：补标题或后台采集刚写完时不能拿到 304 旧页
+        path = urlparse(self.path).path
+        if path in ("/", "/index.html", "/links.json", "/links.txt", "/latest.txt"):
+            self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
     def _json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -114,10 +155,12 @@ class Handler(SimpleHTTPRequestHandler):
             self._json({
                 "count": len(items),
                 "stale": sum(1 for it in items if it.get("stale")),
+                "with_title": sum(1 for it in items if it.get("title")),
                 "marker": load_marker(),
                 "bg_ok": st.get("bg_ok"),
                 "bg_at": st.get("bg_at", ""),
                 "bg_error": st.get("bg_error", ""),
+                "retitle": retitle_snapshot(),
             })
             return
         if path == "/api/recent":
@@ -133,14 +176,28 @@ class Handler(SimpleHTTPRequestHandler):
             return
         return super().do_GET()
 
-    def do_POST(self):
-        if urlparse(self.path).path != "/api/marker":
-            self.send_error(404)
-            return
+    def _body_json(self):
         try:
             length = int(self.headers.get("Content-Length", "0") or 0)
-            body = self.rfile.read(min(length, 4096)) if length else b"{}"
-            data = json.loads(body or b"{}")
+            body = self.rfile.read(min(length, 65536)) if length else b"{}"
+            value = json.loads(body or b"{}")
+            return value if isinstance(value, dict) else {}
+        except (ValueError, TypeError):
+            return None
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        if path == "/api/retitle":
+            self._post_retitle()
+            return
+        if path != "/api/marker":
+            self.send_error(404)
+            return
+        data = self._body_json()
+        if data is None:
+            self._json({"error": "bad json"}, 400)
+            return
+        try:
             seq = int(data.get("seq", 0) or 0)
         except (ValueError, TypeError):
             self._json({"error": "bad json"}, 400)
@@ -151,6 +208,36 @@ class Handler(SimpleHTTPRequestHandler):
                 save_marker(seq)
                 current = seq
         self._json({"marker": current})
+
+    def _post_retitle(self):
+        data = self._body_json()
+        if data is None:
+            self._json({"error": "bad json"}, 400)
+            return
+        raw_keys = data.get("keys", [])
+        keys = [k for k in raw_keys if isinstance(k, str)][:100] if isinstance(raw_keys, list) else []
+        try:
+            limit = max(1, min(100, int(data.get("limit", 20) or 20)))
+        except (ValueError, TypeError):
+            limit = 20
+        with _retitle_guard:
+            if _retitle["running"]:
+                payload = {"started": False, "running": True, **_retitle}
+            else:
+                _retitle.update(
+                    running=True, done=0, total=0, ok=0, error="",
+                    started=time.strftime("%Y-%m-%dT%H:%M:%S"), finished="",
+                )
+                payload = None
+        if payload is not None:
+            self._json(payload)
+            return
+        thread = threading.Thread(
+            target=_retitle_worker, args=(keys or None, limit), daemon=True
+        )
+        thread.start()
+        self._json({"started": True, "running": True,
+                    "total": len(keys) if keys else limit})
 
 
 def main():

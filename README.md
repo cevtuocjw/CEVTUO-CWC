@@ -48,12 +48,16 @@
 ## 功能
 
 - 微信公众号文章 → 链接清单（历史 + 当前标签页）
+- **同一篇只留一条**：短链 `/s/<token>` 会解析出 `biz / mid / idx`，与长链合并；
+  解析失败时再按唯一同标题兜底
 - 每页 100 条；点一行，按住 **Command** 点另一行，中间全部选中
 - **复制选中**只输出链接，一行一个，不带标题
+- 长链接在页面上只占一行（超长用省略号，悬停看全）；复制的始终是完整 URL，一行一个
+- **补标题**：把本页最新的 20 篇未取标题文章当场重抓一遍；失败的标题 30 分钟后自动重试（最多 3 次）
 - **近期复制**：从「上次复制过的最新一篇」之后，一直选到最新
 - 浏览器与 Tuna 共用 `state/copied.json` 游标
 - URL 只保留 `__biz / mid / idx / sn / chksm`，剥掉 `key / pass_ticket / exportkey` 等登录凭证
-- 本地 API：`/api/status`、`/api/recent`、`/api/marker`
+- 本地 API：`/api/status`、`/api/recent`、`/api/marker`、`/api/retitle`
 
 ## 安装（macOS）
 
@@ -142,6 +146,7 @@ end try
 python3 collect.py --backfill --titles 40   # 首次回填 + 标题
 python3 collect.py --quiet                  # 增量（launchd 用）
 python3 collect.py --titles 30              # 继续补历史标题
+python3 collect.py --dedupe                 # 解析短链，合并同一篇的长短链
 python3 collect.py --rebuild                # 只重生成页面
 ```
 
@@ -153,6 +158,15 @@ python3 collect.py --rebuild                # 只重生成页面
 | `public/links.txt` | 全量链接，一行一个，可直接粘进 RWP |
 | `public/latest.txt` | 最新 60 条 |
 | `public/links.json` | 脱敏后的全量数据 |
+
+## 开发与测试
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+去重规则（同一 `biz:mid:idx` 只留一条、短链优先于无 `chksm` 长链、同名兜底）
+都在 `tests/test_collect.py`。CI 在 macOS + Python 3.13 上跑同一组测试。
 
 ## 本地 API
 
@@ -209,8 +223,11 @@ python3 collect.py --rebuild                # 只重生成页面
 - 只能看到微信 **favicon 记录里仍然存在** 的文章；微信会清理旧记录
 - 回填条目只标「历史」，顺序按 favicons 写入先后，不是真实阅读时间
 - 长链缺 `chksm` 会失效，这类条目标「可能失效」，默认不写进 `links.txt`
-- 短链 `/s/<token>` 与长链 `?__biz=...` 可能是同一篇，脚本不去重
-- 标题按需抓取；已删除/被屏蔽的文章会失败并记录 `title_error`
+- 短链 `/s/<token>` 会读取页面里的 `biz / mid / idx` 与长链合并；只有文章已删除、
+  页面取不到标识时，才会退化为「唯一同标题」合并。已删除的短链会保留为一条，
+  不会凭空消失
+- 标题按需抓取；已删除/被屏蔽的文章会失败并记录 `title_error`，30 分钟后自动重试，
+  最多 3 次；也可以点页面上的「补标题」手动重抓（只改标题，不动 URL / 顺序 / `links.txt`）
 
 ## License
 
