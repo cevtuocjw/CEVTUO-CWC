@@ -45,6 +45,7 @@ LATEST_PATH = os.path.join(PUBLIC_DIR, "latest.txt")
 PUBLIC_JSON = os.path.join(PUBLIC_DIR, "links.json")
 LOG_PATH = os.path.join(LOG_DIR, "collect.log")
 LOCK_PATH = os.path.join(ROOT, "state", "collect.lock")
+COPIED_PATH = os.path.join(ROOT, "state", "copied.json")
 
 PROFILE_BASE = os.path.expanduser(
     "~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium/web/profiles"
@@ -383,6 +384,12 @@ def merge_item(dst, src):
         dst["backfill"] = bool(src.get("backfill"))
         changed = True
 
+    sls = src.get("last_seen") or ""
+    dls = dst.get("last_seen") or ""
+    if sls and (not dls or sls > dls):
+        dst["last_seen"] = sls
+        changed = True
+
     sseq = int(src.get("seq", 0) or 0)
     dseq = int(dst.get("seq", 0) or 0)
     if sseq and (not dseq or sseq < dseq):
@@ -445,8 +452,10 @@ def upsert_item(items, by_article, item, touch=False):
     key = item["key"]
     if key in items:
         changed = merge_item(items[key], item)
-        if touch and int(item.get("seq", 0) or 0) > int(items[key].get("seq", 0) or 0):
-            items[key]["seq"] = item["seq"]
+        if touch:
+            items[key]["last_seen"] = now_iso()
+            if int(item.get("seq", 0) or 0) > int(items[key].get("seq", 0) or 0):
+                items[key]["seq"] = item["seq"]
             changed = True
         return {"stored": False, "changed": changed}
 
@@ -462,8 +471,10 @@ def upsert_item(items, by_article, item, touch=False):
             by_article[art] = key
             return {"stored": True, "changed": True}
         changed = merge_item(other, item)
-        if touch and int(item.get("seq", 0) or 0) > int(other.get("seq", 0) or 0):
-            other["seq"] = item["seq"]
+        if touch:
+            other["last_seen"] = now_iso()
+            if int(item.get("seq", 0) or 0) > int(other.get("seq", 0) or 0):
+                other["seq"] = item["seq"]
             changed = True
         return {"stored": False, "changed": changed}
 
@@ -829,6 +840,10 @@ def build_index(items, state=None):
     fresh = [it for it in ordered if not it.get("stale")]
     today = datetime.now().strftime("%Y-%m-%d")
     new_today = sum(1 for it in ordered if it.get("first_seen", "").startswith(today))
+    opened_today = sum(
+        1 for it in ordered
+        if (it.get("first_seen") or "")[:10] == today or (it.get("last_seen") or "")[:10] == today
+    )
     bg_ok = state.get("bg_ok")
     if bg_ok is True:
         bg_html = '<div class="bgstatus ok">后台采集正常 · 最后运行 %s</div>' % html.escape(
@@ -849,6 +864,7 @@ def build_index(items, state=None):
     page = page.replace("__WITH_TITLE__", str(with_title))
     page = page.replace("__STALE__", str(stale))
     page = page.replace("__NEW_TODAY__", str(new_today))
+    page = page.replace("__OPENED_TODAY__", str(opened_today))
     page = page.replace("__GENERATED__", now_iso())
     page = page.replace("__DATA__", data)
     save_text(INDEX_PATH, page)
@@ -956,12 +972,12 @@ tr.sel:hover{background:color-mix(in srgb,var(--accent) 19%,transparent)}
         <div class="sub">微信公众号文章链接</div>
       </div>
     </div>
-    <div class="meta">共 <b id="count">__COUNT__</b> 篇 · 有标题 __WITH_TITLE__ · 可能失效 __STALE__ · 今日发现 __NEW_TODAY__ · 生成于 __GENERATED__</div>
+    <div class="meta">共 <b id="count">__COUNT__</b> 篇 · 有标题 __WITH_TITLE__ · 可能失效 __STALE__ · 今日新发现 __NEW_TODAY__ · 今日打开 __OPENED_TODAY__ · 生成于 __GENERATED__</div>
     <button id="live" class="live" hidden></button>
     <div class="bar">
       <input id="q" type="search" placeholder="搜标题、链接或 __biz…">
       <label class="chk"><input id="onlyTitle" type="checkbox"> 只看有标题</label>
-      <label class="chk"><input id="onlyNew" type="checkbox"> 只看新发现</label>
+      <label class="chk"><input id="onlyNew" type="checkbox"> 只看今日</label>
       <label class="chk"><input id="showStale" type="checkbox"> 含可能失效</label>
       <span id="selInfo" class="selinfo"></span>
     </div>
@@ -1019,15 +1035,17 @@ let lastAct = Date.now();
 function esc(s){return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 function shortBiz(b){return b ? b.slice(0,14) : "";}
 function fmtDate(s){return s ? s.slice(0,16).replace("T"," ") : "";}
+function todayStr(){const d=new Date();return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");}
 
 function filtered(){
   const q = qEl.value.trim().toLowerCase();
   const only = onlyTitleEl.checked;
   const onlyNew = onlyNewEl.checked;
   const showStale = showStaleEl.checked;
+  const today = todayStr();
   return DATA.filter(it => {
     if (only && !it.title) return false;
-    if (onlyNew && !it.first_seen) return false;
+    if (onlyNew && (it.first_seen||"").slice(0,10) !== today && (it.last_seen||"").slice(0,10) !== today) return false;
     if (it.stale && !showStale) return false;
     if (!q) return true;
     return (it.title||"").toLowerCase().includes(q) || it.url.toLowerCase().includes(q) || (it.key||"").toLowerCase().includes(q);
@@ -1448,26 +1466,40 @@ def run(args):
                         log("Favicons 新增 %d 篇" % added, args.quiet)
                     added_total += added
 
-            # 当前标签页：很多时候文章还没写 favicon，Sessions 已经先有了
+            # 当前标签页：很多时候文章还没写 favicon，Sessions 已经先有了。
+            # session_keys 记住上一轮见过的标签页：只有“这轮新出现”的标签才处理，
+            # 否则同一批打开着的旧文章会每 10 秒被重新解析、重新顶到最上面。
             next_seq = int(state.get("next_seq", 1) or 1)
+            previous_sessions = set(state.get("session_keys") or [])
+            first_session_scan = "session_keys" not in state
+            current_sessions = set()
             added = 0
-            seen_keys = set()
             for url in session_urls(profile):
                 found = canonical(url)
                 if not found:
                     continue
                 kind, key, clean = found
                 full_key = "%s:%s" % (kind, key)
-                # 多个 Tabs_* 文件会重复列出同一个标签页；本轮只看一次，
-                # 否则同一条短链会被反复解析、反复把 seq 往后推。
-                if full_key in seen_keys:
+                # 多个 Tabs_* 文件会重复列出同一个标签页；本轮只看一次。
+                if full_key in current_sessions:
                     continue
-                seen_keys.add(full_key)
+                current_sessions.add(full_key)
+                if full_key in previous_sessions:
+                    continue
                 if full_key in items:
+                    # 第一次启用跨轮去重：现有标签页只记「今天打开过」，不改 seq
+                    if first_session_scan:
+                        items[full_key]["last_seen"] = now_iso()
+                        merged_total += 1
                     continue
                 # 短链先解析真身：同一篇文章如果已经在 Favicons 里以长链存在，
                 # 这次就只合并，不再新增一条重复。
                 art = key if kind == "long" else (resolve_short(clean) or "")
+                target = items.get(by_article.get(art)) if art else None
+                if first_session_scan and target is not None:
+                    target["last_seen"] = now_iso()
+                    merged_total += 1
+                    continue
                 item = {
                     "key": full_key,
                     "kind": kind,
@@ -1477,6 +1509,7 @@ def run(args):
                     "article": art,
                     "stale": kind == "long" and "chksm=" not in clean,
                     "first_seen": now_iso(),
+                    "last_seen": now_iso(),
                     "backfill": False,
                     "seq": next_seq,
                 }
@@ -1486,6 +1519,7 @@ def run(args):
                     added += 1
                 elif result["changed"]:
                     merged_total += 1
+            state["session_keys"] = sorted(current_sessions)
             state["next_seq"] = next_seq
             state["last_run"] = now_iso()
             if added:
@@ -1526,6 +1560,43 @@ def run(args):
         build_index(ordered, state)
         log("写入 %d 篇（新增 %d，合并 %d）→ index.html / links.txt / latest.txt"
             % (len(ordered), added_total, merged_total), args.quiet)
+
+
+def reindex_command(args):
+    """按真实发现时间重排 seq，修掉「合并/重开把旧文章顶到新文章上面」造成的乱序。
+
+    只改 seq 和复制游标，不动 URL / 标题 / 去重结果。
+    """
+    with collect_lock():
+        data = load_json(LINKS_PATH, {"version": 1, "items": []})
+        items = {it["key"]: it for it in data.get("items", []) if it.get("key")}
+        prepare_items(items)
+        dedupe_items(items, resolve_limit=0, quiet=args.quiet)
+
+        ordered = sorted(
+            items.values(),
+            key=lambda it: (it.get("first_seen") or "", int(it.get("seq", 0) or 0)),
+        )
+        for n, it in enumerate(ordered, 1):
+            it["seq"] = n
+
+        state = load_json(STATE_PATH, {})
+        state["next_seq"] = len(ordered) + 1
+
+        marker = load_json(COPIED_PATH, {"last_seq": 0})
+        at = marker.get("at") or ""
+        if at:
+            upto = [it for it in ordered if not it.get("first_seen") or it["first_seen"] <= at]
+        else:
+            upto = [it for it in ordered if not it.get("first_seen")]
+        new_marker = max((it["seq"] for it in upto), default=0)
+        save_json(COPIED_PATH, {"last_seq": new_marker, "at": marker.get("at", "")})
+
+        save_json(STATE_PATH, state)
+        save_json(LINKS_PATH, {"version": 1, "generated_at": now_iso(), "items": ordered})
+        build_index(ordered, state)
+        log("按发现时间重排：%d 篇，next_seq=%d，复制游标=%d"
+            % (len(ordered), state["next_seq"], new_marker), args.quiet)
 
 
 def dedupe_command(args):
@@ -1586,6 +1657,7 @@ def main():
     ap.add_argument("--rebuild", action="store_true", help="不读库，只按 links.json 重新生成页面")
     ap.add_argument("--dedupe", action="store_true", help="解析短链并按文章标识合并重复，然后重建页面")
     ap.add_argument("--dedupe-limit", type=int, default=0, help="--dedupe 本次最多解析多少条短链（0=全部）")
+    ap.add_argument("--reindex", action="store_true", help="按真实发现时间重排顺序并修复复制游标")
     ap.add_argument("--no-auto-dedupe", action="store_true", help="日常采集不自动解析短链/合并重复")
     ap.add_argument("--quiet", action="store_true")
     ap.add_argument("--background", action="store_true", help="launchd 调用：记录后台采集状态")
@@ -1594,6 +1666,9 @@ def main():
 
     if args.dedupe:
         dedupe_command(args)
+        return
+    if args.reindex:
+        reindex_command(args)
         return
     with collect_lock():
         run(args)

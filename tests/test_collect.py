@@ -173,6 +173,24 @@ class DedupeTest(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertEqual(items["long:BIZ:100:1"]["seq"], 99)
 
+    def test_touch_records_last_seen(self):
+        long = long_item(seq=10)
+        items = {long["key"]: long}
+        by_article = collect.article_map(items)
+        incoming = short_item(article="BIZ:100:1", seq=99)
+
+        collect.upsert_item(items, by_article, incoming, touch=True)
+
+        self.assertTrue(items["long:BIZ:100:1"].get("last_seen"))
+
+    def test_merge_item_keeps_newer_last_seen(self):
+        dst = long_item(last_seen="2026-12-02T09:00:00")
+        src = short_item(last_seen="2026-12-03T09:00:00")
+
+        collect.merge_item(dst, src)
+
+        self.assertEqual(dst["last_seen"], "2026-12-03T09:00:00")
+
     def test_historical_dedupe_keeps_earliest_seq(self):
         long = long_item(seq=10)
         items = {long["key"]: long}

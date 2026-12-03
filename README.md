@@ -50,6 +50,8 @@
 - 微信公众号文章 → 链接清单（历史 + 当前标签页）
 - **同一篇只留一条**：短链 `/s/<token>` 会解析出 `biz / mid / idx`，与长链合并；
   解析失败时再按唯一同标题兜底
+- **重开不重复**：再次打开已有文章只更新「今日打开」，不新增条目；Sessions 只处理
+  本轮新出现的标签页，不会每 10 秒把同一批旧文章重新顶到上面
 - 每页 100 条；点一行，按住 **Command** 点另一行，中间全部选中
 - **复制选中**只输出链接，一行一个，不带标题
 - 长链接在页面上只占一行（超长用省略号，悬停看全）；复制的始终是完整 URL，一行一个
@@ -147,6 +149,7 @@ python3 collect.py --backfill --titles 40   # 首次回填 + 标题
 python3 collect.py --quiet                  # 增量（launchd 用）
 python3 collect.py --titles 30              # 继续补历史标题
 python3 collect.py --dedupe                 # 解析短链，合并同一篇的长短链
+python3 collect.py --reindex                # 按真实发现时间重排顺序（修乱序）
 python3 collect.py --rebuild                # 只重生成页面
 ```
 
