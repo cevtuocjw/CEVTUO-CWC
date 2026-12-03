@@ -212,6 +212,18 @@ class DedupeTest(unittest.TestCase):
         self.assertEqual(list(items), ["long:BIZ:100:1"])
         self.assertEqual(items["long:BIZ:100:1"]["seq"], short["seq"])
 
+    def test_upsert_upgrades_short_to_long_with_touch_keeps_new_seq(self):
+        short = short_item(article="BIZ:100:1", seq=10)
+        items = {short["key"]: short}
+        by_article = collect.article_map(items)
+
+        result = collect.upsert_item(items, by_article, long_item(seq=99), touch=True)
+
+        self.assertTrue(result["stored"])
+        only = items["long:BIZ:100:1"]
+        self.assertEqual(only["seq"], 99)
+        self.assertTrue(only.get("last_seen"))
+
     def test_duplicate_report_clean_after_merge(self):
         items = {
             long_item()["key"]: long_item(),

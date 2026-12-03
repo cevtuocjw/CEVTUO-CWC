@@ -465,10 +465,15 @@ def upsert_item(items, by_article, item, touch=False):
     if other is not None:
         # 长链比短链更适合当代表：新长链留下，旧短链并进来后删掉
         if item.get("kind") == "long" and other.get("kind") == "short":
+            new_seq = int(item.get("seq", 0) or 0)
             merge_item(item, other)
             del items[other_key]
             items[key] = item
             by_article[art] = key
+            if touch:
+                item["last_seen"] = now_iso()
+                if new_seq:
+                    item["seq"] = new_seq
             return {"stored": True, "changed": True}
         changed = merge_item(other, item)
         if touch:
@@ -1487,10 +1492,14 @@ def run(args):
                 if full_key in previous_sessions:
                     continue
                 if full_key in items:
-                    # 第一次启用跨轮去重：现有标签页只记「今天打开过」，不改 seq
-                    if first_session_scan:
-                        items[full_key]["last_seen"] = now_iso()
-                        merged_total += 1
+                    # 这轮新出现的标签页：记「今天打开过」；非首次扫描时提到最上面。
+                    # 第一次启用跨轮去重时只记 last_seen，不改 seq，避免一次性乱序。
+                    target = items[full_key]
+                    target["last_seen"] = now_iso()
+                    merged_total += 1
+                    if not first_session_scan:
+                        target["seq"] = next_seq
+                        next_seq += 1
                     continue
                 # 短链先解析真身：同一篇文章如果已经在 Favicons 里以长链存在，
                 # 这次就只合并，不再新增一条重复。
